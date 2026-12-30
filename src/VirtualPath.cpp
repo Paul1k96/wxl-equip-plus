@@ -25,6 +25,7 @@
 
 #include "game/Io.hpp"
 #include "engine/assets/shared/models/m2/M2Format.hpp"
+#include "wxl/StorageApi.h"
 
 #include <cstdarg>
 #include <cstdint>
@@ -34,6 +35,7 @@
 #include <cstring>
 #include <cctype>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -73,8 +75,10 @@ namespace wxl::scripts::equipextension
             std::fputc('\n', f);
             std::fclose(f);
         }
+        // Storage callbacks run from both the main thread and AsyncFileRead.
+        std::recursive_mutex g_vpathMutex;
+
         // virtual path -> raw file bytes (both .mdx and 00.skin entries per model).
-        // Accessed from the game's main thread only; no mutex needed.
         std::unordered_map<std::string, std::vector<uint8_t>> g_virtualBytes;
 
         // cmo -> list of virtual paths it owns, for O(n) cleanup on eviction.
@@ -765,9 +769,27 @@ namespace wxl::scripts::equipextension
 
         // ─── Client-side provider ─────────────────────────────────────────────
 
+        static bool HasModelOrSkinExtension(const char* name) noexcept
+        {
+            const char* dot = nullptr;
+            for (const char* p = name; *p; ++p)
+                if (*p == '.') dot = p;
+            if (!dot) return false;
+            auto eqLower = [](const char* a, const char* b) noexcept {
+                while (*a && *b)
+                {
+                    if (LowerAscii(*a++) != *b++) return false;
+                }
+                return *a == '\0' && *b == '\0';
+            };
+            return eqLower(dot, ".m2") || eqLower(dot, ".mdx") || eqLower(dot, ".skin");
+        }
+
         static bool VirtualProvide(const char* name, std::vector<uint8_t>& out)
         {
-            if (!name) return false;
+            if (!name || !HasModelOrSkinExtension(name)) return false;
+
+            std::lock_guard<std::recursive_mutex> lock(g_vpathMutex);
 
             // Global overrides apply to every loader, not just our own mangled paths, so this
             // has to run before the "_wxl_" short-circuit below. Guarded on g_lazyResolvers too:
@@ -825,144 +847,32 @@ namespace wxl::scripts::equipextension
             return true;
         }
 
-        // OLD: self-registering global (constructed at DLL load, calling straight into the core's
-        // internal wxl::runtime::storage::RegisterClientProvider). Extensions cannot call core
-        // functions directly (see PORTING_GUIDE.md Step 9 / troubleshooting), and confirmed against
-        // the real wxl/PluginApi.h: WXL_Api has no storage/provider registration member at all --
-        // Log/Subscribe/Emit/HookAttach/PublishInterface/GetInterface/Ui*, nothing else. So this
-        // module now hooks the archive file-I/O primitives itself, the same four addresses the core's
-        // own StorageHook does (offsets::io::kFileOpen/kFileRead/kFileSize/kFileClose in
-        // WxlOffsets.hpp), via api->HookAttach -- "alongside any party already detouring it" is
-        // exactly this case: the core's own IPC-backed host provider chains behind this one.
-        // See detail::InstallFileHooks / VPathRegisterStorageProvider below.
-
-        // --- extension-owned virtual file layer -----------------------------------------------
-        // A "handle" the client sees for a virtual file is just the address of one of these,
-        // heap-allocated on open and freed on close. Never touches the real archive file handle
-        // space, so the chained-through original I/O primitives never see it.
-        struct VirtualHandle
+        int __cdecl StorageProvideCallback(const char* name, const WXL_ByteSink* sink)
         {
+            if (!name || !sink || !sink->Write) return 0;
             std::vector<uint8_t> bytes;
-            uint32_t             cursor = 0;
-        };
-
-        // Live virtual handles, so FileSize/FileRead/FileClose can tell "one of ours" apart from a
-        // real archive handle without any tag bit the client's own handles might also set.
-        std::unordered_map<void*, std::unique_ptr<VirtualHandle>>& LiveHandles()
-        {
-            static std::unordered_map<void*, std::unique_ptr<VirtualHandle>> handles;
-            return handles;
+            if (!VirtualProvide(name, bytes) || bytes.empty()) return 0;
+            sink->Write(sink->ctx, bytes.data(), static_cast<unsigned int>(bytes.size()));
+            return 1;
         }
 
-        offsets::io::Storage_FileOpenFn  g_origFileOpen  = nullptr;
-        offsets::io::Storage_FileReadFn  g_origFileRead  = nullptr;
-        offsets::io::Storage_FileSizeFn  g_origFileSize  = nullptr;
-        offsets::io::Storage_FileCloseFn g_origFileClose = nullptr;
-
-        // Local case-insensitive substring check -- EquipExtension.cpp has its own ContainsCI, but
-        // that's a separate translation unit with no shared declaration, so this file needs its own.
-        // Used only by the temporary texturecomponents diagnostic below.
-        static bool ContainsCI(const char* haystack, const char* needle) noexcept
+        bool InstallStorageProvider(const WXL_Api* api)
         {
-            if (!haystack || !needle) return false;
-            const size_t hLen = std::strlen(haystack);
-            const size_t nLen = std::strlen(needle);
-            if (nLen == 0 || nLen > hLen) return false;
-            for (size_t i = 0; i + nLen <= hLen; ++i)
+            if (!api || !api->GetInterface) return false;
+            auto* storage = static_cast<const WXL_StorageApi*>(
+                api->GetInterface("wxl.storage", WXL_STORAGE_API_VERSION));
+            if (!storage || !storage->RegisterClientProvider)
             {
-                size_t j = 0;
-                for (; j < nLen; ++j)
-                {
-                    if (std::tolower(static_cast<unsigned char>(haystack[i + j])) !=
-                        std::tolower(static_cast<unsigned char>(needle[j])))
-                        break;
-                }
-                if (j == nLen) return true;
+                if (api->Log)
+                    api->Log(WXL_LOG_ERROR, "equip-plus",
+                             "VirtualPath: wxl.storage v1 interface unavailable");
+                return false;
             }
-            return false;
-        }
-
-        int __stdcall FileOpenDetour(void* archive, const char* name, uint32_t flags, void** out)
-        {
-            std::vector<uint8_t> bytes;
-            if (name && VirtualProvide(name, bytes))
-            {
-                auto handle = std::make_unique<VirtualHandle>();
-                handle->bytes = std::move(bytes);
-                void* key = handle.get();
-                LiveHandles().emplace(key, std::move(handle));
-                if (out) *out = key;
-                VPathLog("  FileOpenDetour: served virtual '%s' (%p)", name, key);
-                return 1;
-            }
-            const bool isTexComponent = name && ContainsCI(name, "texturecomponents");
-            const int result = g_origFileOpen(archive, name, flags, out);
-            if (isTexComponent)
-            {
-                VPathLog("  FileOpenDetour: PASSTHROUGH texturecomponents '%s' -> result=%d out=%p",
-                         name, result, out ? *out : nullptr);
-            }
-            return result;
-        }
-
-        uint32_t __stdcall FileSizeDetour(void* handle, uint32_t* sizeHigh)
-        {
-            auto it = LiveHandles().find(handle);
-            if (it != LiveHandles().end())
-            {
-                if (sizeHigh) *sizeHigh = 0;
-                return static_cast<uint32_t>(it->second->bytes.size());
-            }
-            return g_origFileSize(handle, sizeHigh);
-        }
-
-        int __stdcall FileReadDetour(void* handle, void* dst, uint32_t len, uint32_t* read, void* ovl, uint32_t unk)
-        {
-            auto it = LiveHandles().find(handle);
-            if (it != LiveHandles().end())
-            {
-                VirtualHandle& vh = *it->second;
-                uint32_t remaining = vh.cursor < vh.bytes.size()
-                                   ? static_cast<uint32_t>(vh.bytes.size()) - vh.cursor : 0;
-                uint32_t toCopy = len < remaining ? len : remaining;
-                if (toCopy && dst) std::memcpy(dst, vh.bytes.data() + vh.cursor, toCopy);
-                vh.cursor += toCopy;
-                if (read) *read = toCopy;
-                return 1;
-            }
-            return g_origFileRead(handle, dst, len, read, ovl, unk);
-        }
-
-        int __stdcall FileCloseDetour(void* handle)
-        {
-            auto it = LiveHandles().find(handle);
-            if (it != LiveHandles().end())
-            {
-                LiveHandles().erase(it);
-                return 1;
-            }
-            return g_origFileClose(handle);
-        }
-
-        bool InstallFileHooks(const WXL_Api* api)
-        {
-            if (!api) return false;
-            bool ok = true;
-            ok &= api->HookAttach("wxl-equip-plus:FileOpen",  offsets::io::kFileOpen,
-                                  reinterpret_cast<void*>(&FileOpenDetour),
-                                  reinterpret_cast<void**>(&g_origFileOpen),  WXL_HOOK_DEFAULT_PRIORITY) != 0;
-            ok &= api->HookAttach("wxl-equip-plus:FileSize",  offsets::io::kFileSize,
-                                  reinterpret_cast<void*>(&FileSizeDetour),
-                                  reinterpret_cast<void**>(&g_origFileSize),  WXL_HOOK_DEFAULT_PRIORITY) != 0;
-            ok &= api->HookAttach("wxl-equip-plus:FileRead",  offsets::io::kFileRead,
-                                  reinterpret_cast<void*>(&FileReadDetour),
-                                  reinterpret_cast<void**>(&g_origFileRead),  WXL_HOOK_DEFAULT_PRIORITY) != 0;
-            ok &= api->HookAttach("wxl-equip-plus:FileClose", offsets::io::kFileClose,
-                                  reinterpret_cast<void*>(&FileCloseDetour),
-                                  reinterpret_cast<void**>(&g_origFileClose), WXL_HOOK_DEFAULT_PRIORITY) != 0;
-            if (!ok)
-                api->Log(WXL_LOG_ERROR, "equip-plus", "VirtualPath: one or more file-I/O hooks failed");
-            return ok;
+            storage->RegisterClientProvider(&StorageProvideCallback);
+            if (api->Log)
+                api->Log(WXL_LOG_INFO, "equip-plus",
+                         "VirtualPath: registered client provider via wxl.storage");
+            return true;
         }
     }
 
@@ -1673,7 +1583,7 @@ namespace wxl::scripts::equipextension
     // second "did I call this early enough" question to answer later.
     void VPathRegisterStorageProvider(const WXL_Api* api)
     {
-        InstallFileHooks(api);
+        InstallStorageProvider(api);
     }
 
     size_t VPathBuildKey(char* out, size_t outSz, void* cmo,
@@ -1697,6 +1607,8 @@ namespace wxl::scripts::equipextension
                        uint32_t variantKey,
                        const char* materialPatchSpec)
     {
+        std::lock_guard<std::recursive_mutex> lock(g_vpathMutex);
+
         uint16_t sorted[16];
         uint32_t n = geoCount < 16 ? geoCount : 16;
         for (uint32_t i = 0; i < n; ++i) sorted[i] = geoIds[i];
@@ -1775,6 +1687,7 @@ namespace wxl::scripts::equipextension
 
     void VPathEvictCmo(void* cmo)
     {
+        std::lock_guard<std::recursive_mutex> lock(g_vpathMutex);
         auto it = g_cmoVPaths.find(cmo);
         if (it == g_cmoVPaths.end()) return;
         for (const auto& path : it->second)
@@ -1789,6 +1702,8 @@ namespace wxl::scripts::equipextension
                              const char* evictionPool, bool forceBake, bool mirrorAcrossY,
                              const char* keySuffix)
     {
+        std::lock_guard<std::recursive_mutex> lock(g_vpathMutex);
+
         if (!realMdxPath || !*realMdxPath) return false;
         const bool hasTexPath = texPath && *texPath;
         const bool hasMatSpec = materialPatchSpec && *materialPatchSpec;
@@ -1918,6 +1833,8 @@ namespace wxl::scripts::equipextension
                                       const char* materialPatchSpec, const uint16_t* geoIds,
                                       uint32_t geoCount, char* outVirtualPath, size_t outVirtualPathSz)
     {
+        std::lock_guard<std::recursive_mutex> lock(g_vpathMutex);
+
         if (!keySourcePath || !*keySourcePath || !byteSourcePath || !*byteSourcePath) return false;
 
         char keyNormPath[264];
@@ -1981,6 +1898,7 @@ namespace wxl::scripts::equipextension
 
     void VPathRegisterLazyResolver(VPathLazyResolver resolver)
     {
+        std::lock_guard<std::recursive_mutex> lock(g_vpathMutex);
         if (resolver) g_lazyResolvers.push_back(resolver);
     }
 

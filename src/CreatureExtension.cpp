@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -406,8 +407,11 @@ namespace wxl::scripts::creatureextension
 
     // Same search pattern as EquipExtension's LoadSidecarModels: bare filename, DBFilesClient\
     // beside it, and DBFilesClient\ inside every mounted Data\*.MPQ directory (patch overrides).
+    static std::recursive_mutex g_creatureSidecarMutex;
+
     static void LoadCreatureSidecar()
     {
+        std::lock_guard<std::recursive_mutex> lock(g_creatureSidecarMutex);
         if (g_sidecarLoaded) return;
         g_sidecarLoaded = true;
 
@@ -572,12 +576,13 @@ namespace wxl::scripts::creatureextension
     // real archive path can't smuggle in bytes for the wrong model.
     static bool CreatureLazyResolve(const char* normVirtualPath)
     {
-        LoadCreatureSidecar(); // no-op after the first call; must run before the sidecar tables are read
-
         char decodedPath[264] = {};
         uint32_t displayId = 0;
         if (!VPathDecodeGlobalVirtualKey(normVirtualPath, decodedPath, sizeof(decodedPath), &displayId))
             return false;
+
+        std::lock_guard<std::recursive_mutex> lock(g_creatureSidecarMutex);
+        LoadCreatureSidecar();
 
         if (g_sidecarCreatureModelPath.find(displayId) == g_sidecarCreatureModelPath.end())
             return false; // not a displayId this module knows about

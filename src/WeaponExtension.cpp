@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -537,8 +538,11 @@ namespace wxl::scripts::weaponextension
     // Same search pattern as CreatureExtension's LoadCreatureSidecar / EquipExtension's
     // LoadSidecarModels: bare filename, DBFilesClient\ beside it, and DBFilesClient\ inside every
     // mounted Data\*.MPQ directory (patch overrides).
+    static std::recursive_mutex g_weaponSidecarMutex;
+
     static void LoadWeaponSidecar()
     {
+        std::lock_guard<std::recursive_mutex> lock(g_weaponSidecarMutex);
         if (g_sidecarLoaded) return;
         g_sidecarLoaded = true;
 
@@ -1014,12 +1018,13 @@ namespace wxl::scripts::weaponextension
     // archive path can't smuggle in bytes for the wrong weapon.
     static bool WeaponLazyResolve(const char* normVirtualPath)
     {
-        LoadWeaponSidecar(); // no-op after the first call; must run before the sidecar tables are read
-
         char decodedPath[264] = {};
         uint32_t displayId = 0;
         if (!VPathDecodeGlobalVirtualKey(normVirtualPath, decodedPath, sizeof(decodedPath), &displayId))
             return false;
+
+        std::lock_guard<std::recursive_mutex> lock(g_weaponSidecarMutex);
+        LoadWeaponSidecar();
 
         auto it = g_sidecarWeaponModelPath.find(displayId);
         if (it == g_sidecarWeaponModelPath.end())
